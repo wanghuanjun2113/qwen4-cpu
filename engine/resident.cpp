@@ -137,6 +137,7 @@ static void load(Runtime &s, const char *root, const char *manifest, int bits, i
                  bool touch) {
     auto &w = s.w;
     Reader r(w, root, manifest);
+    const auto page_mask = uintptr_t(sysconf(_SC_PAGESIZE)) - 1;
     auto load_mat = [&](Matrix &m, int n, int k, int quant, const string &key) {
         init_mat(m, n, k, quant);
         pack(m, r.get(key, size_t(n) * k), 0, n);
@@ -253,8 +254,8 @@ static void load(Runtime &s, const char *root, const char *manifest, int bits, i
         auto bank = [&](Matrix &m, const string &key) {
             auto src = r.get(mlp + "experts." + key, size_t(E) * m.n * m.k);
             pack(m, src, 0, E * m.n);
-            auto begin = ((uintptr_t)src + 4095) & ~uintptr_t(4095);
-            auto end = ((uintptr_t)(src + size_t(E) * m.n * m.k)) & ~uintptr_t(4095);
+            auto begin = ((uintptr_t)src + page_mask) & ~page_mask;
+            auto end = ((uintptr_t)(src + size_t(E) * m.n * m.k)) & ~page_mask;
             madvise((void *)begin, end - begin, MADV_DONTNEED);
         };
         bank(l.gu, "gate_up_proj");
@@ -309,6 +310,9 @@ void Scratch::init(int n, int cap) {
         }
 }
 
+API const char *resident_kernel() {
+    return Q4_KERNEL;
+}
 API const char *resident_abi() {
     return ABI;
 }
@@ -348,7 +352,8 @@ API Runtime *create(const char *root, const char *manifest, const int *cores, in
                 if (addr >= base && addr < base + file->len)
                     off = max(off, addr - base + size_t(s->w.shard_rows) * 128 * 2);
             }
-            off = (off + 4095) & ~size_t(4095);
+            const auto mask = size_t(sysconf(_SC_PAGESIZE)) - 1;
+            off = (off + mask) & ~mask;
             if (off < file->len) madvise((char *)file->p + off, file->len - off, MADV_DONTNEED);
         }
         return s.release();

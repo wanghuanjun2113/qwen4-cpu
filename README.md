@@ -1,10 +1,78 @@
 # Qwen4 CPU
 
-面向 **Qwen4-35B-A3B** 的单并发文本推理框架。Python 提供 HTTP 服务与热更新控制，C++17 在 Linux AArch64 上执行模型前向。推理只使用 CPU，支持流式输出、混合量化、MTP 多 token 预测，以及 DRAM 和 SSD 两级前缀缓存。
+面向 **Qwen4-35B-A3B** 的单并发文本推理框架。Python 提供 HTTP 服务与热更新控制，C++17 根据主机指令集选择前向内核。推理只使用 CPU，支持流式输出、混合量化、MTP 多 token 预测，以及 DRAM 和 SSD 两级前缀缓存。
 
-本仓对应 **CPU83** 构建。双路鲲鹏 920 上，15 次不复用前缀的 2048 输入、2048 输出请求，平均首字时间 **2.310 秒**，后续平均 **9.291 毫秒/token**。13 次达到解码目标，首字均超过 1 秒。扩展精度测试尚不能确认与 BF16 等精度。
+以下性能数据来自 **CPU83 原始 Linux AArch64 构建**，尚未在新增兼容内核上复测整模型。双路鲲鹏 920 上，15 次不复用前缀的 2048 输入、2048 输出请求，平均首字时间 **2.310 秒**，后续平均 **9.291 毫秒/token**。13 次达到解码目标，首字均超过 1 秒。扩展精度测试尚不能确认与 BF16 等精度。
 
-[命名与量化](#cpu83-的命名与量化) · [快速启动](#快速启动) · [性能对比](#bf16-与-cpu83-性能对比) · [任务精度](#任务精度) · [目录与代码量](#目录与代码量) · [服务接口](#服务接口) · [五项加速技术](#五项加速技术) · [运行指南](engine/README.md)
+[一键安装](#一键安装) · [内核自动选择](#内核自动选择) · [启动服务](#启动服务) · [命名与量化](#cpu83-的命名与量化) · [性能对比](#bf16-与-cpu83-性能对比) · [任务精度](#任务精度) · [目录与代码量](#目录与代码量) · [服务接口](#服务接口) · [五项加速技术](#五项加速技术) · [运行指南](engine/README.md)
+
+## 一键安装
+
+```bash
+git clone https://github.com/wanghuanjun2113/qwen4-cpu.git
+cd qwen4-cpu
+./install.sh
+```
+
+安装不需要模型权重。请先准备 Bash、Python 3.10+ 和 `venv`。首次从源码构建需要 GCC 12+ 或近期的 Clang，以及 OpenMP。macOS 使用 Apple Clang 时可通过 `brew install libomp` 安装 OpenMP。[安装脚本](install.sh)只管理项目内的 `engine/.venv` 和原生库，不修改系统软件包。
+
+**什么时候需要编译？** 安装器按 [requirements.txt](engine/requirements.txt) 检查 Python 依赖，随后分别检查常驻库 `resident.so` 和前向库 `forward.so`。
+
+| 场景 | 安装器的处理 |
+|---|---|
+| 首次克隆，或只有旧版库、没有构建记录 | 自动编译两份库，写入 `engine/build/native.json` |
+| 重复安装，源码和库摘要匹配 | 在子进程中验证加载、ABI、内核标识和整数点积。通过后直接复用，无需编译器 |
+| 只改了前向源码，或其中一份库损坏 | ABI 兼容时只重编受影响的库 |
+| 换机或更换内核 | 重新检测 CPU，按当前系统和内核检查产物。需要切换 ABI 时整套重编并重启服务 |
+
+## 内核自动选择
+
+[CPU 检测](engine/cpu.py)读取操作系统报告的指令集。Linux 上，AArch64 优先读取 `AT_HWCAP`，x86-64 取 `/proc/cpuinfo` 中各核指令集的交集。macOS 使用 `sysctl`。支持的系统范围为 64 位小端 Linux 和 macOS。
+
+| 架构 | 优先级从高到低 | 选择依据 |
+|---|---|---|
+| AArch64（含 Apple Silicon） | `sdot` → `neon` → `portable` | 有 NEON 和点积扩展时使用 SDOT。只有基础 NEON 时使用加宽乘法和分组求和，无需 FP16FML |
+| x86-64（Intel / AMD） | `avx2` → `portable` | Linux 检查 AVX、AVX2 和 FMA，macOS 检查 AVX2 和 FMA |
+
+[构建程序](engine/build_native.py)会跳过 CPU 不支持的内核。自动模式下，若优化内核编译或试运行失败，会继续尝试较低档的兼容实现。新库通过验证后才更新链接。降级保留原来的模型与量化设置，性能可能不同。所有路径都需要 OpenMP 运行库。
+
+```bash
+# 以下命令在仓库根目录按需执行
+./install.sh --check              # 只检查依赖和现有库，不安装或编译
+./install.sh --kernel portable    # 手动选择通用内核
+./install.sh --force              # 重新自动选择并强制编译
+./engine/tests/native.sh          # 编译并执行无模型测试
+```
+
+例如，安装日志中的 `sdot > neon > portable` 是候选顺序，`reuse neon: resident, forward` 表示本次复用了 NEON 库。启动时 [serve.sh](engine/serve.sh) 会检查并优先保留已安装的兼容内核。服务运行期间不会自动切换计算内核。手动指定不支持的内核会报错。更多环境选项见[运行指南](engine/README.md#安装和内核选择)。
+
+**验证范围**　Apple Silicon 上的 SDOT、NEON 和通用内核均已通过[无模型测试](engine/tests/README.md)。x86-64 通用路径仅在 Rosetta 下验证了部分算子，AVX2 内核仅完成交叉编译，尚未在原生 x86-64 主机上运行。
+
+## 启动服务
+
+请自行准备受信任的原始 BF16 检查点。目录需包含 `config.json`、`model.safetensors.index.json`、索引列出的分片、`tokenizer_config.json`、`generation_config.json`、`tiktoken.model` 和 `encoding_qwen4.py`。[manifest.py](engine/manifest.py) 检查模型结构，[tokens.py](engine/tokens.py) 校验编码器摘要后执行其代码。其他模型或编码器版本不保证兼容。仓库不包含权重或编码器。
+
+原测试配置预热后 RSS 约 96.18 GB，进程峰值 101.56 GB。自动选择内核不会降低模型本身的内存要求。请为系统、前缀缓存及其他进程预留空间。
+
+```bash
+# 从仓库根目录进入引擎目录，无需手动激活虚拟环境
+cd engine
+export MODEL=/path/to/Qwen4-35B-A3B
+./serve.sh --model "$MODEL" --capacity 40960 --chunk 2048 \
+  --bits 4 --dense 4 --hc 8 --draft 3 --draft-probability 0.45 \
+  --dram-mib 0 --ssd-mib 0 --port 18329
+```
+
+默认线程数取可用逻辑 CPU 数与 80 的较小值。复现原测试配置时请加上 `--threads 84`。Linux 双节点示例为 `--nodes 0,1 --threads 42`。服务默认仅监听本机，一次处理一个请求。另开终端查看 `/health` 的 `cpu_kernel` 和 `worker_threads`，确认实际内核和线程数，再验证流式输出。
+
+```bash
+curl -sS http://127.0.0.1:18329/health
+curl -N http://127.0.0.1:18329/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"解释潮汐为什么会变化。"}],"temperature":0,"stream":true,"max_tokens":128}'
+```
+
+要启用两级前缀缓存，将启动命令中的两个零预算改为 `--block 1024 --dram-mib 2048 --ssd-mib 16384 --ssd-dir "$PWD/store"`。另加 `--kv-dir "$PWD/live"` 可以将当前请求的 KV 映射到文件。两类存储独立计量，文件可能命中 Linux 页缓存。请为每个实例使用独立的私有目录。
 
 ## 架构
 
@@ -14,7 +82,7 @@
 
 - **常驻状态**由 [resident.so](engine/resident.cpp) 管理，包括权重映射、量化打包、CPU 绑核、活动 KV 和循环状态。可选的文件映射为活动 KV 提供后备存储。
 - **前向计算**由 [forward.so](engine/forward.cpp) 执行。模型包含 30 层门控 Delta 网络（GDN）和 10 层稀疏注意力（QSA）。每个 MoE 层从 256 个路由专家中选择 8 个，并计算一个共享专家。
-- **软件与硬件**使用 Python 3.11、tiktoken、GCC 12、OpenMP 和 ARM NEON。Linux 提供文件映射、线程亲和性和 Unix 域套接字。NumPy 仅用于部分开发测试。服务不依赖 PyTorch、GPU 或 NPU。
+- **图中的基准环境**使用 Python 3.11、tiktoken、GCC 12、OpenMP 和 ARM NEON。Linux 提供文件映射、线程亲和性和 Unix 域套接字。NumPy 仅用于部分开发测试。服务不依赖 PyTorch、GPU 或 NPU。
 
 ## CPU83 的命名与量化
 
@@ -34,7 +102,7 @@
 | QSA 的 Q、K、V | 按头量化为 INT8 | 同左，K/V 缓存为 INT8 |
 | 注意力索引、GDN 循环状态 | FP32 | FP32 |
 
-加载时，[权重打包函数 `pack`](engine/resident.cpp) 从同一份 BF16 权重分别生成预填充和解码布局。W8 逐输出通道对称量化。W4 沿输入维每 128 个权重分一组，[算法 `grid128`](engine/grid.hpp) 比较不同截断范围和缩放系数的正负方向，选择重建误差较小的方案。[解码内核](engine/decode.hpp)在寄存器内解包，用 ARM SDOT 做整数点积，以 INT32 累加，再按尺度还原为 FP32。
+加载时，[权重打包函数 `pack`](engine/resident.cpp) 从同一份 BF16 权重分别生成预填充和解码布局。W8 逐输出通道对称量化。W4 沿输入维每 128 个权重分一组，[算法 `grid128`](engine/grid.hpp) 比较不同截断范围和缩放系数的正负方向，选择重建误差较小的方案。[解码内核](engine/decode.hpp)在寄存器内解包，在支持点积的 ARM CPU 上用 SDOT 做整数点积，以 INT32 累加，再按尺度还原为 FP32。
 
 ### 为什么这样选
 
@@ -42,36 +110,6 @@
 - **单并发解码优先减少权重读取。** 每步只处理少数位置，权重复用较少。W4 每组 128 个权重占 64 字节，加一个 FP32 尺度共 68 字节。相比 W8，这部分权重的读取量接近减半，代价是需要同时存放两套布局。
 - **在误差敏感处保留 8 位。** 开发阶段用 8 条自拟提示，在相同的 350 个生成位置对照量化模型和 BF16 的输出分布。早期实验中，仅将 HC 从 W4 提到 W8，平均 KL 散度从 0.882 降至 0.216。另一次独立对照中，仅提升 GDN 输出投影，平均 KL 从 0.1505 降至 0.1214。仅提升输入投影则降至 0.1185，但额外读取的权重约为前者的 3 倍。因此选择提升输出投影。KL 越小表示分布越接近，任务精度见下方实测。
 - **兼顾词表排序和缓存容量。** [`Step::refine_head`](engine/forward.cpp) 对距最高分不超过 4 的候选所在的 8 行块做 W8 重算，降低近分候选的排序误差。[QSA](engine/attention.hpp) 将 K/V 压缩到 8 位，保留 FP32 索引。启用 MTP 时，KV 和索引从 FP16 K/V 方案的 28,160 字节/token 降到 19,712 字节/token，减少 30%。
-
-## 快速启动
-
-需要支持 ASIMDDP 和 ASIMDFHM 的 Linux AArch64 主机、Bash、GCC 12 及 OpenMP。实测配置预热后 RSS 约 96.18 GB，进程峰值 101.56 GB。启动前还应为操作系统、前缀缓存和其他进程预留内存。
-
-请自行准备受信任的原始 BF16 检查点。目录需包含 `config.json`、`model.safetensors.index.json`、索引列出的分片、`tokenizer_config.json`、`generation_config.json`、`tiktoken.model` 和 `encoding_qwen4.py`。[manifest.py](engine/manifest.py) 检查模型结构，[tokens.py](engine/tokens.py) 校验编码器摘要后执行其代码。其他模型或编码器版本不保证兼容。仓库不包含权重或编码器。
-
-```bash
-git clone https://github.com/wanghuanjun2113/qwen4-cpu.git
-cd qwen4-cpu/engine
-python3.11 -m venv .venv
-source .venv/bin/activate
-python -m pip install -r requirements.txt
-./build.sh
-export MODEL=/path/to/Qwen4-35B-A3B
-./serve.sh --model "$MODEL" --threads 84 --capacity 40960 --chunk 2048 \
-  --bits 4 --dense 4 --hc 8 --draft 3 --draft-probability 0.45 \
-  --dram-mib 0 --ssd-mib 0 --port 18329
-```
-
-以上命令使用测试配置。请按可用物理核数调整 `--threads`，例如两节点可指定 `--nodes 0,1 --threads 42`。服务默认仅监听本机，一次处理一个请求。另开终端验证流式输出。
-
-```bash
-curl -sS http://127.0.0.1:18329/health
-curl -N http://127.0.0.1:18329/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"Qwen4-35B-A3B","messages":[{"role":"user","content":"解释潮汐为什么会变化。"}],"temperature":0,"stream":true,"max_tokens":128}'
-```
-
-要启用两级前缀缓存，将启动命令中的两个零预算改为 `--block 1024 --dram-mib 2048 --ssd-mib 16384 --ssd-dir "$PWD/store"`。另加 `--kv-dir "$PWD/live"` 可以将当前请求的 KV 映射到文件。两类存储独立计量，文件可能命中 Linux 页缓存。请为每个实例使用独立的私有目录。
 
 ## 测试结果
 
@@ -137,13 +175,14 @@ GSM8K 净少答对 3 题。MMLU-Pro 净增的 18 题中，11 题来自只有一�
 
 | 目录 | 源文件 | 物理行数 | 主要功能 |
 |---|---:|---:|---|
-| [engine/](engine/) | 19 | 3,805 | HTTP 服务、分词、缓存、模型加载、C++ 前向与构建脚本 |
-| [engine/tests/](engine/tests/) | 20 | 1,735 | 原生算子、回退、稀疏注意力、缓存、热更新及 SSE 测试 |
+| [仓库根目录](install.sh) | 1 | 45 | 创建虚拟环境、安装依赖、触发按需构建 |
+| [engine/](engine/) | 23 | 4,402 | CPU 检测、原生内核、服务、分词、缓存与模型加载 |
+| [engine/tests/](engine/tests/) | 22 | 1,905 | 安装与降级、算子、回退、注意力、缓存、热更及 SSE 测试 |
 | [benchmarks/](benchmarks/) | 1 | 52 | 从公开测量记录复算请求统计及配对得失 |
 | [benchmarks/results/](benchmarks/results/) | 0 | 0 | 5 张 CSV，包含性能、精度与分学科数据 |
 | [docs/](docs/) | 0 | 0 | 项目插图目录 |
 | [docs/images/](docs/images/) | 0 | 0 | 架构图 PNG |
-| **合计** | **40** | **5,592** | **推理与服务 3,805 行，测试和复核 1,787 行** |
+| **合计** | **47** | **6,404** | **安装与引擎 4,447 行，测试和复核 1,957 行** |
 
 ## 服务接口
 
@@ -161,7 +200,7 @@ GSM8K 净少答对 3 题。MMLU-Pro 净增的 18 题中，11 题来自只有一�
 
 ### 热更新与测试
 
-在 `engine/` 下修改计算内核后执行 `./build.sh forward && python manage.py reload`。服务等待当前请求结束，校验 ABI 并执行短输入探测，再切换计算库。用 `python manage.py rollback` 回退一版。常驻权重、状态布局、线程拓扑和 Python 层的变更需要重启。仅加载可信代码，服务无公网认证。
+在 `engine/` 下修改计算内核后执行 `./build.sh forward && .venv/bin/python manage.py reload`。服务等待当前请求结束，校验 ABI 并执行短输入探测，再切换计算库。用 `.venv/bin/python manage.py rollback` 回退一版。常驻权重、状态布局、线程拓扑和 Python 层的变更需要重启。仅加载可信代码，服务无公网认证。
 
 同版专项实测内部切换 48.57 ms，含在途请求等待 1028.55 ms，回滚 51.45 ms。原始、在途、替换和回滚四次各 96 个 ID 一致。
 
@@ -178,7 +217,7 @@ python3 tests/client.py --input 2048 --output 2048 --repeat 2
 
 ## 五项加速技术
 
-1. **ARM SDOT 和混合精度。** [预填充内核](engine/sdot.hpp)按 12 个位置 × 8 个输出通道做 W8A8 点积。解码使用分组 W4 或逐通道 W8，GDN 输出投影至少 8 位。[输出头](engine/forward.cpp)先扫描全词表，再用 W8 重算接近最高分的词块。
+1. **向量点积和混合精度。** 在支持 SDOT 的 ARM 上，[预填充内核](engine/sdot.hpp)按 12 个位置 × 8 个输出通道做 W8A8 点积。解码使用分组 W4 或逐通道 W8，GDN 输出投影至少 8 位。[输出头](engine/forward.cpp)先扫描全词表，再用 W8 重算接近最高分的词块。
 2. **NUMA 本地化与专家共享。** [常驻库](engine/resident.cpp)绑定线程并按分片首次触页。[多行核验](engine/verify.hpp)按路由专家归并多行输入，同一专家的权重可服务多个位置，减少重复读取。
 3. **压缩注意力和循环状态更新。** [QSA](engine/attention.hpp)按头量化 Q/K/V，索引保持 FP32。开启 MTP 后 KV 与索引合计 19,712 字节/token。[GDN](engine/forward.cpp)写回当前状态时同步累积下一位置的键点积。
 4. **多 token 提案与验证。** [解码循环](engine/runtime.py)利用检查点自带的 MTP 层和本次输出中重复的后缀提出候选，按连续置信度缩短草稿。目标模型核验完整词表，遇到不匹配时只提交正确前缀和目标赢家。

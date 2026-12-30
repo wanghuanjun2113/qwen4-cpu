@@ -292,8 +292,8 @@ struct Step {
                 for (int d = 0; d < H; d += 16) {
                     auto q = vld1q_s8(x + d);
 #define LOGITS(a)                                                                                            \
-    u[a] = vdotq_laneq_s32(u[a], vld1q_s8(src + 32 * a), q, a);                                              \
-    v[a] = vdotq_laneq_s32(v[a], vld1q_s8(src + 32 * a + 16), q, a)
+    u[a] = dot_lane<a>(u[a], vld1q_s8(src + 32 * a), q);                                              \
+    v[a] = dot_lane<a>(v[a], vld1q_s8(src + 32 * a + 16), q)
                     LOGITS(0);
                     LOGITS(1);
                     LOGITS(2);
@@ -557,6 +557,7 @@ void Step::moe(const Layer &l) {
 static inline void transition(const float *in, float *after, const float *k, const float *q,
                               const float *next, float decay, const float32x4_t *delta, float32x4_t *acc,
                               float32x4_t *output) {
+#if defined(Q4_SDOT) || defined(Q4_NEON)
     uint32_t bits;
     memcpy(&bits, &decay, 4);
     int count = A;
@@ -644,6 +645,20 @@ static inline void transition(const float *in, float *after, const float *k, con
                  : "cc", "memory", "v0", "v1", "v2", "v3", "v4", "v5", "v6", "v7", "v8", "v9", "v10", "v11",
                    "v12", "v13", "v14", "v15", "v16", "v17", "v18", "v19", "v20", "v21", "v22", "v23", "v24",
                    "v25", "v26", "v27", "v28", "v29", "v30", "v31");
+#else
+    for (int d = 0; d < 8; d++) {
+        float32x4_t y = {}, a = {};
+        for (int j = 0; j < A; j++) {
+            const int offset = j * 32 + 4 * d;
+            auto v = vfmaq_n_f32(vmulq_n_f32(vld1q_f32(in + offset), decay), delta[d], k[j]);
+            vst1q_f32(after + offset, v);
+            y = vfmaq_n_f32(y, v, q[j]);
+            a = vfmaq_n_f32(a, v, next[j]);
+        }
+        output[d] = y;
+        acc[d] = a;
+    }
+#endif
 }
 
 void Step::gdn(const Layer &l, int z) {
@@ -913,6 +928,9 @@ void Step::qsa(const Layer &l, int z, bool write_only) {
     mark(4);
 }
 
+API const char *forward_kernel() {
+    return Q4_KERNEL;
+}
 API const char *forward_abi() {
     return ABI;
 }
@@ -1170,4 +1188,15 @@ API int verify(Runtime *s, int *inputs, int pos, int width, int *output, int gen
 
 API void draft_probability(Runtime *s, float threshold) {
     s->min_probability = threshold;
+}
+// Called in a disposable process before publishing a build. Inputs come from
+// the caller so the selected machine instructions cannot be constant-folded.
+API int kernel_probe(const int8_t *a, const int8_t *b) {
+    auto v = dot_i8(vdupq_n_s32(0), vld1q_s8(a), vld1q_s8(b));
+    for (int j = 0; j < 4; ++j) {
+        int ref = 0;
+        for (int i = 4*j; i < 4*j+4; ++i) ref += int(a[i])*b[i];
+        if (v[j] != ref) return 0;
+    }
+    return 1;
 }

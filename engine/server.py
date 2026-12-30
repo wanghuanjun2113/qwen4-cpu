@@ -53,11 +53,13 @@ class Service:
             model_id=e.model_id,
             backend="cpu",
             pid=os.getpid(),
-            cores=e.cores,
+            cores=e.cores if hasattr(os, "sched_setaffinity") else [],
+            worker_threads=len(e.cores),
+            cpu_kernel=e.kernel,
             capacity=e.capacity,
             chunk=e.chunk,
             expert_bits=e.bits,
-            prefill_kernel="SDOT" if 16 not in (e.bits, e.dense, e.hc) else "mixed or BF16",
+            prefill_kernel=e.kernel.upper() if 16 not in (e.bits, e.dense, e.hc) else "mixed or BF16",
             prefill_bits=[16 if b == 16 else 8 for b in (e.bits, e.dense, e.hc)],
             kv_dtype="K8_V8",
             index_dtype="FP32",
@@ -262,7 +264,7 @@ class Control(socketserver.StreamRequestHandler):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--model", type=Path, required=True)
-    p.add_argument("--threads", type=int, default=80)
+    p.add_argument("--threads", type=int)
     p.add_argument("--nodes", type=lambda v: list(map(int, v.split(","))))
     p.add_argument("--draft", type=int, default=0)
     p.add_argument("--draft-probability", type=float, default=0.25)

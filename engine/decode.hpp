@@ -1,7 +1,7 @@
 #pragma once
 #include "state.hpp"
 
-// The tested Kunpeng 920 supports ASIMDDP. Build with -mcpu=tsv110+dotprod.
+// Dynamic INT8 activation quantization, shared across CPU backends.
 inline float abs_max(const float *x, int k) {
     float32x4_t a = {}, b = {}, c = {}, d = {};
     for (int j = 0; j < k; j += 16) {
@@ -41,8 +41,8 @@ static inline void gemv8(const int8_t *w, const float *sc, const int8_t *x, floa
 #pragma GCC unroll 4
             for (int j = 0; j < 4; j++) {
                 auto r = w + i * 4 + j * 16;
-                a[j] = vdotq_s32(a[j], q0, vld1q_s8(r));
-                b[j] = vdotq_s32(b[j], q1, vld1q_s8(r + 64));
+                a[j] = dot_i8(a[j], q0, vld1q_s8(r));
+                b[j] = dot_i8(b[j], q1, vld1q_s8(r + 64));
             }
         }
         for (int j = 0; j < 4; j++)
@@ -72,8 +72,8 @@ static inline void gemv4(const int8_t *w, const float *sc, const int8_t *x, cons
                     auto u = vld1q_s8(w + g * 256 + i / 2 + j * 64);
                     auto a = vshlq_n_s8(u, 4);
                     auto b = vandq_s8(u, vdupq_n_s8(-16));
-                    acc[j] = vdotq_s32(acc[j], a, l);
-                    acc[j] = vdotq_s32(acc[j], b, h);
+                    acc[j] = dot_i8(acc[j], a, l);
+                    acc[j] = dot_i8(acc[j], b, h);
                 }
             }
             auto v = reduce4(acc[0], acc[1], acc[2], acc[3]);

@@ -45,6 +45,7 @@ inline void prep_rows(const float *x, int k, int first, int end, const int *orde
 // dimensions K are multiples of 8. A short token tail suppresses stores.
 __attribute__((noinline)) static void tile12(const int8_t *x, const int8_t *w, float *out, int k, int n,
                                              int rows, const float *xs, const float *ws) {
+#if defined(Q4_SDOT)
     register int32x4_t a0 asm("v8");
     register int32x4_t a1 asm("v9");
     register int32x4_t a2 asm("v10");
@@ -199,6 +200,21 @@ __attribute__((noinline)) static void tile12(const int8_t *x, const int8_t *w, f
     if (rows <= 11) return;
     vst1q_f32(out + 11 * n + 0, vmulq_f32(vcvtq_f32_s32(a22), vmulq_n_f32(s0, xs[11])));
     vst1q_f32(out + 11 * n + 4, vmulq_f32(vcvtq_f32_s32(a23), vmulq_n_f32(s1, xs[11])));
+#else
+    // Same 12x8 packed panels. Each input lane contains four consecutive K bytes.
+    for (int t = 0; t < rows; t++) {
+        int32x4_t lo = {}, hi = {};
+        for (int d = 0; d < k; d += 4) {
+            int32_t word;
+            memcpy(&word, x + d * MR + t * 4, sizeof(word));
+            auto v = vreinterpretq_s8_s32(vdupq_n_s32(word));
+            lo = dot_i8(lo, vld1q_s8(w + d * NR), v);
+            hi = dot_i8(hi, vld1q_s8(w + d * NR + 16), v);
+        }
+        vst1q_f32(out + t * n, vmulq_f32(vcvtq_f32_s32(lo), vmulq_n_f32(vld1q_f32(ws), xs[t])));
+        vst1q_f32(out + t * n + 4, vmulq_f32(vcvtq_f32_s32(hi), vmulq_n_f32(vld1q_f32(ws + 4), xs[t])));
+    }
+#endif
 }
 
 inline void project_rows(const Matrix &m, const int8_t *buf, const float *scales, float *y, int rows,

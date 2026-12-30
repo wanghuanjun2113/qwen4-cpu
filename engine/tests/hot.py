@@ -26,6 +26,10 @@ def variant():
         dst = Path(d)
         for name in [
             "build.sh",
+            "build_native.py",
+            "cpu.py",
+            "simd.hpp",
+            "portable.hpp",
             "forward.cpp",
             "state.hpp",
             "kernels.hpp",
@@ -47,7 +51,8 @@ def variant():
                 if "__builtin_prefetch" not in line and "auto addr" not in line
             )
         )
-        subprocess.run(["./build.sh", "forward"], cwd=dst, check=True)
+        profile = json.loads((root / "build/native.json").read_text())["kernel"]
+        subprocess.run(["./build.sh", "--kernel", profile, "forward"], cwd=dst, check=True)
         return (dst / "build/forward.so").read_bytes()
 
 

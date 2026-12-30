@@ -9,7 +9,7 @@ from pathlib import Path
 
 p = argparse.ArgumentParser()
 p.add_argument("model")
-p.add_argument("--threads", type=int, default=80)
+p.add_argument("--threads", type=int)
 p.add_argument("--chunk", type=int, default=512)
 p.add_argument("--capacity", type=int, default=40960)
 p.add_argument("--bits", type=int, default=8)

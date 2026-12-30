@@ -1,5 +1,5 @@
 #pragma once
-#include <arm_neon.h>
+#include "simd.hpp"
 
 // Only for sigmoid and shifted softmax. Values outside [-80,80] are
 // effectively saturated for these two operations. Range reduction keeps

@@ -1,5 +1,5 @@
 #pragma once
-#include <arm_neon.h>
+#include "simd.hpp"
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -40,7 +40,11 @@ struct Region {
         len = bytes;
         p = mmap(nullptr, bytes, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
         if (p == MAP_FAILED) throw runtime_error("anonymous mmap failed");
+#ifdef MADV_HUGEPAGE
         madvise(p, bytes, huge ? MADV_HUGEPAGE : MADV_NOHUGEPAGE);
+#else
+        (void)huge;
+#endif
     }
     ~Region() {
         if (p && p != MAP_FAILED) munmap(p, len);
@@ -196,9 +200,14 @@ struct Team {
     }
 };
 inline void pin(int cpu) {
+#ifdef __linux__
+    if (cpu < 0 || cpu >= CPU_SETSIZE) throw runtime_error("CPU id outside affinity mask");
     cpu_set_t set;
     CPU_ZERO(&set);
     CPU_SET(cpu, &set);
     if (sched_setaffinity(0, sizeof(set), &set)) throw runtime_error("CPU affinity failed");
+#else
+    (void)cpu; // macOS schedules the OpenMP workers.
+#endif
 }
 #define API extern "C" __attribute__((visibility("default")))

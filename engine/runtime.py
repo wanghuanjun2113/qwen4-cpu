@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 from manifest import manifest
+from cpu import available_cpus, profiles
 
 HERE = Path(__file__).resolve().parent
 INT, IP, PTR, STR = C.c_int, C.POINTER(C.c_int), C.c_void_p, C.c_char_p
@@ -40,9 +41,15 @@ PHASES = (
 
 
 def cores_for(threads, nodes=None):
-    allowed = os.sched_getaffinity(0)
+    allowed = available_cpus()
+    if threads < 1:
+        raise ValueError("threads must be positive")
     cpu = Path("/sys/devices/system/node")
     ids = sorted(int(p.name[4:]) for p in cpu.glob("node[0-9]*")) if nodes is None else nodes
+    if not cpu.is_dir() or not ids:
+        if nodes is not None or threads > len(allowed):
+            raise ValueError("no NUMA topology or insufficient available CPUs")
+        return sorted(allowed)[:threads]
     by_node = [[c for c in sorted(allowed) if (cpu / f"node{n}/cpu{c}").exists()] for n in ids]
     if nodes is None:
         by_node = [group for group in by_node if group]
@@ -71,7 +78,7 @@ class Engine:
         self,
         model,
         *,
-        threads=80,
+        threads=None,
         nodes=None,
         capacity=40960,
         chunk=512,
@@ -94,7 +101,9 @@ class Engine:
             raise ValueError("bits must be 4, 8 or 16")
         if not 1 <= chunk <= min(8192, capacity) or capacity > 1048576:
             raise ValueError("bad chunk or capacity")
-        self.original = os.sched_getaffinity(0)
+        self.original = available_cpus()
+        if threads is None:
+            threads = min(80, len(self.original))
         self.cores = cores_for(threads, nodes)
         self.capacity, self.chunk, self.profile = capacity, chunk, profile
         self.bits, self.dense = bits, dense
@@ -103,6 +112,11 @@ class Engine:
         path = (HERE / "build/resident.so").resolve(strict=True)
         self.resident_id = hashlib.sha256(path.read_bytes()).hexdigest()
         self.base = lib = C.CDLL(str(path))
+        if not hasattr(lib, "resident_kernel"):
+            raise RuntimeError("Legacy native libraries. Run ./install.sh first.")
+        self.kernel = bind(lib, "resident_kernel", STR)().decode()
+        if self.kernel not in profiles():
+            raise RuntimeError(f"Incompatible CPU kernel {self.kernel}. Rerun ./install.sh.")
         self.abi = bind(lib, "resident_abi", STR)()
         self.rec_bytes = bind(lib, "rec_bytes", C.c_size_t)()
         self.kv_row_bytes = bind(lib, "kv_row_bytes", C.c_size_t)()
@@ -126,14 +140,19 @@ class Engine:
             error,
         )
         if not self.handle:
-            os.sched_setaffinity(0, self.original)
+            if hasattr(os, "sched_setaffinity"):
+                os.sched_setaffinity(0, self.original)
             raise RuntimeError(error.value.decode())
         self.kv_storage = "dram"
         if kv_dir:
             try:
                 Path(kv_dir).mkdir(mode=0o700, parents=True, exist_ok=True)
                 with tempfile.TemporaryFile(dir=kv_dir) as f:
-                    os.posix_fallocate(f.fileno(), 0, self.kv_bytes * self.capacity)
+                    size = self.kv_bytes * self.capacity
+                    if hasattr(os, "posix_fallocate"):
+                        os.posix_fallocate(f.fileno(), 0, size)
+                    else:
+                        f.truncate(size)
                     if bind(lib, "back_context", INT, PTR, INT)(self.handle, f.fileno()):
                         raise OSError("failed to map the live KV file")
                 self.kv_storage = "file"
@@ -156,7 +175,8 @@ class Engine:
         if self.handle:
             bind(self.base, "destroy", None, PTR)(self.handle)
             self.handle = None
-            os.sched_setaffinity(0, self.original)
+            if hasattr(os, "sched_setaffinity"):
+                os.sched_setaffinity(0, self.original)
             self._release(self.active)
             if self.previous is not self.active:
                 self._release(self.previous)
@@ -179,7 +199,10 @@ class Engine:
             raise ValueError("publish a content-addressed build with build.sh")
         lib = C.CDLL(str(path))
         try:
-            if bind(lib, "forward_abi", STR)() != self.abi:
+            if (
+                bind(lib, "forward_abi", STR)() != self.abi
+                or bind(lib, "forward_kernel", STR)().decode() != self.kernel
+            ):
                 raise ValueError("incompatible resident ABI")
             verify = bind(lib, "verify", INT, PTR, IP, INT, INT, IP, INT, IP)
             bind(lib, "draft_probability", None, PTR, C.c_float)

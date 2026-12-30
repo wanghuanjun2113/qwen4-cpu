@@ -37,8 +37,8 @@ inline void qk2(const QueryKey8 *q, const QueryKey8 &x, const QueryKey8 &y, floa
 #pragma GCC unroll 8
         for (int j = 0; j < 8; j++) {
             auto v = vld1q_s8(q[j].x + d);
-            a[j] = vdotq_s32(a[j], v, k0);
-            b[j] = vdotq_s32(b[j], v, k1);
+            a[j] = dot_i8(a[j], v, k0);
+            b[j] = dot_i8(b[j], v, k1);
         }
     }
 #pragma GCC unroll 2
@@ -116,8 +116,8 @@ inline void values_i8(Part &part, const QueryKey8 **values, float prob[span][8],
             for (int g = 0; g < groups; g++) {
                 auto x = matrix[d][g], y = matrix[d + 1][g];
 #define ACC(i, j, lane)                                                                                      \
-    a[i] = vdotq_laneq_s32(a[i], x, weights[limb][g][j], lane);                                              \
-    b[i] = vdotq_laneq_s32(b[i], y, weights[limb][g][j], lane)
+    a[i] = dot_lane<lane>(a[i], x, weights[limb][g][j]);                                              \
+    b[i] = dot_lane<lane>(b[i], y, weights[limb][g][j])
                 ACC(0, 0, 0);
                 ACC(1, 0, 1);
                 ACC(2, 0, 2);

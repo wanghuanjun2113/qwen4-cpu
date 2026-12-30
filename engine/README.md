@@ -2,19 +2,27 @@
 
 下列命令均在仓库的 `engine/` 目录执行。
 
-适用 Qwen4-35B-A3B 的 33 片 BF16 检查点，Linux AArch64、支持 ASIMDDP 和 ASIMDFHM 的鲲鹏 920、GCC 12 与 Python 3.11。只依赖主机 CPU 和内存。服务按一个请求一次处理，支持可变输入、输出、流式响应、贪心解码和非思考文本聊天。服务没有注册 NPU、GPU、CANN、PyTorch 或 vLLM。多模态、采样和连续批处理不在本次范围。
+适用 Qwen4-35B-A3B 的 33 片 BF16 检查点。服务按一个请求一次处理，支持可变输入、输出、流式响应、贪心解码和文本聊天。模型权重由用户提供。启动时直接读取原始权重并在内存中打包，不写入模型目录。
+
+## 安装和内核选择
+
+从本目录运行 `../install.sh`。脚本使用 Python 3.10+、Bash 和 `venv`，安装 [requirements.txt](requirements.txt) 中的依赖。可通过 `PYTHON=python3.11 ../install.sh` 指定创建环境的解释器。服务脚本会自动使用这里的 `.venv`。如需换 Python 大版本，请在干净的目录重新安装。
+
+- Linux 推荐 GCC 12+ 和 OpenMP。Debian / Ubuntu 可先安装 `g++ python3-venv`，使用 Clang 时另需 `libomp-dev`。可通过 `CXX=g++-12` 指定编译器。
+- macOS 需要 Xcode 命令行工具和 OpenMP。使用 Homebrew 时运行 `brew install libomp`。自定义路径可设置 `LIBOMP_PREFIX="$(brew --prefix libomp)"`。macOS 不绑核，不传 `--nodes`，文件后备使用文件扩展而非预分配，请保证磁盘空间充足。
+- AArch64 优先使用 SDOT，其次为基础 NEON。x86-64 优先使用 AVX2 点积，Linux 检查 AVX、AVX2 和 FMA，macOS 检查 AVX2 和 FMA。两者均有 GCC/Clang 通用向量实现。默认在安装时选择，运行中不自动切换。CPU 内核与 `--bits`、`--dense`、`--hc` 的量化选择相互独立。
+
+`build/native.json` 记录主机目标、内核、源码及依赖头文件摘要、ABI 和库摘要。需要离线复用时，请从可信构建环境复制完整的 `build/`（含两个软链接和对应的带摘要库），配合相同版本源码使用。只复制两份旧 .so 或缺少元数据时会重新构建。有效库在子进程中通过加载、ABI、内核标识和点积检查后才能复用。安装器可以在没有编译器的情况下复用匹配的产物，但仍需可用的 Python 依赖和 OpenMP 运行库。
+
+使用 `../install.sh --kernel portable` 指定兼容路径，或用 `../install.sh --force` 回到自动选择。可选内核有 `sdot`、`neon`、`avx2` 和 `portable`。显式选择不支持的内核会失败。切换指令集或 ABI 时请整套重编并重启服务，不能仅热更一份库。
 
 ## 快速启动
 
-宿主机需要 g++、OpenMP、Python 和 Bash。新环境中先安装依赖。运行时直接读取原始权重并在内存中打包，不写入模型目录。
-
 ```bash
-python3 -m venv .venv
+../install.sh
 source .venv/bin/activate
-python -m pip install -r requirements.txt
-./build.sh
 export MODEL=/path/to/Qwen4-35B-A3B
-./serve.sh --model "$MODEL" --threads 84 --bits 4 --dense 4 --hc 8 --draft 3 --draft-probability 0.45 \
+./serve.sh --model "$MODEL" --bits 4 --dense 4 --hc 8 --draft 3 --draft-probability 0.45 \
   --capacity 40960 --chunk 2048 --port 18329
 ```
 
@@ -35,7 +43,7 @@ curl -NsS http://127.0.0.1:18329/v1/chat/completions \
 
 | 参数 | 含义 |
 |---|---|
-| --threads | 根据进程可用 CPU 集合选择线程，含调用线程。本次实测用 84 核，四节点各 21 核 |
+| --threads | 根据进程可用 CPU 集合选择线程，含调用线程。服务默认取可用核数与 80 的较小值。本次实测用 84 核，四节点各 21 核 |
 | --nodes | 逗号分隔的 NUMA 节点列表，如 --nodes 1,3 --threads 40。缺省使用所有可用节点 |
 | --bits | 路由专家和共享专家的权重位宽，4、8 或 16 |
 | --dense | 注意力输入、全注意力输出、PLE 和解码输出头的基础位宽，GDN 输出及最终候选重算规则见下文 |
@@ -44,7 +52,7 @@ curl -NsS http://127.0.0.1:18329/v1/chat/completions \
 | --chunk | 单次预填充的行数上限，长提示分段执行。建议 2048，根据可用内存调整 |
 | --lazy-ple | 不预读约 41 GB 的 PLE 表，以缺页代价换取更低的初始驻留量 |
 
-预填充的专家、注意力和超连接矩阵使用 W8A8 的 12×8 SDOT 内核，解码按本表选择 W4A8 或 W8A8。两套权重分别从同一份原始 BF16 打包。W4 每 128 元素一组，W8 逐输出通道定标。GDN 输出投影最低 8 位。W4 解码按 128 个权重的误差选择截断幅度和有符号尺度。使用 dense=4 时，预填充读出使用 8 位输出头，解码先在完整词表使用 4 位权重打分，再以 8 位权重和激活重算距全局最高分不超过 4 的候选所在的 8 行块。最终比较所有分数。这是混合精度决策，不能视为数学等价的全词表 W8。超连接的小型注入矩阵、路由、卷积和归一化保留 BF16 或 FP32。QSA 使用 8 位 Q/K/V 和每头的 FP32 尺度。局部 softmax 使用 FP32，乘 V 时以两组有符号 8 位数表示权重，整数累加后恢复浮点。索引和 GDN 状态保留 FP32。编译器显式指定 -mcpu=tsv110+dotprod+fp16fml。运行前请检查目标主机 CPU 特性。
+预填充的专家、注意力和超连接矩阵在 ARM 点积路径上使用 W8A8 的 12×8 SDOT 内核，解码按本表选择 W4A8 或 W8A8。两套权重分别从同一份原始 BF16 打包。W4 每 128 元素一组，W8 逐输出通道定标。GDN 输出投影最低 8 位。W4 解码按 128 个权重的误差选择截断幅度和有符号尺度。使用 dense=4 时，预填充读出使用 8 位输出头，解码先在完整词表使用 4 位权重打分，再以 8 位权重和激活重算距全局最高分不超过 4 的候选所在的 8 行块。最终比较所有分数。这是混合精度决策，不能视为数学等价的全词表 W8。超连接的小型注入矩阵、路由、卷积和归一化保留 BF16 或 FP32。QSA 使用 8 位 Q/K/V 和每头的 FP32 尺度。局部 softmax 使用 FP32，乘 V 时以两组有符号 8 位数表示权重，整数累加后恢复浮点。索引和 GDN 状态保留 FP32。编译时只针对选中的内核启用相应的指令扩展。
 
 需要 8 位解码可设置 --bits 8 --dense 8 --hc 8。当前程序也支持 --bits 16 --dense 16 --hc 16 --draft 0 来检查 BF16 线性权重，仍采用本版压缩 KV 和向量激活。本文的 BF16 性能参照使用另一版运行时，不能直接互换结果。程序把权重、工作区和状态留在主机内存，实际进程占用还包括预读文件页。低内存时可先减小 chunk、capacity 和 DRAM 前缀预算，再按需关闭 PLE 预读。
 
@@ -64,7 +72,7 @@ curl -NsS http://127.0.0.1:18329/v1/chat/completions \
 添加如下参数启用前缀。默认 DRAM 和 SSD 前缀预算均为 0，便于测冷请求。缓存仅在同一受信任使用域内共享，SSD 文件含可恢复的模型状态，按私有数据保管。多用户隔离需不同服务和目录。
 
 ```bash
-./serve.sh --model "$MODEL" --threads 84 --bits 4 --dense 4 --hc 8 --draft 3 --draft-probability 0.45 \
+./serve.sh --model "$MODEL" --bits 4 --dense 4 --hc 8 --draft 3 --draft-probability 0.45 \
   --block 1024 --dram-mib 2048 --ssd-mib 16384 --ssd-dir "$PWD/store"
 ```
 

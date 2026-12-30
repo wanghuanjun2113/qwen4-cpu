@@ -28,8 +28,8 @@ static void multi4(const int8_t *w, const float *scale, const Input8 *const *q, 
                     auto a = vshlq_n_s8(packed, 4), b = vandq_s8(packed, vdupq_n_s8(-16));
 #pragma GCC unroll 4
                     for (int i = 0; i < B; i++) {
-                        auto v = vdotq_s32(acc[i][j], a, lo[i]);
-                        acc[i][j] = vdotq_s32(v, b, hi[i]);
+                        auto v = dot_i8(acc[i][j], a, lo[i]);
+                        acc[i][j] = dot_i8(v, b, hi[i]);
                     }
                 }
             }
@@ -62,7 +62,7 @@ static void multi8(const int8_t *w, const float *scale, const Input8 *const *q, 
                 auto data = vld1q_s8(r);
 #pragma GCC unroll 4
                 for (int i = 0; i < B; i++)
-                    acc[i][j] = vdotq_s32(acc[i][j], v[i], data);
+                    acc[i][j] = dot_i8(acc[i][j], v[i], data);
             }
         }
         for (int i = 0; i < B; i++) {
