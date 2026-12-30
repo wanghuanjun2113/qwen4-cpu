@@ -39,11 +39,14 @@ def profiles():
             if getauxval:
                 getauxval.argtypes = [ctypes.c_ulong]
                 getauxval.restype = ctypes.c_ulong
-                hwcap = getauxval(16)  # AT_HWCAP: ASIMD and ASIMDDP
-                neon, dot = bool(hwcap & (1 << 1)), bool(hwcap & (1 << 20))
+                hwcap = getauxval(16)  # AT_HWCAP
+                # Linux SDOT builds also enable Armv8.2-A CRC32, LSE and RDM.
+                required = (1 << 7) | (1 << 8) | (1 << 12) | (1 << 20)
+                neon, dot = bool(hwcap & (1 << 1)), hwcap & required == required
             else:
                 flags = _linux_flags()
-                neon, dot = "asimd" in flags, "asimddp" in flags
+                neon = "asimd" in flags
+                dot = {"crc32", "atomics", "asimdrdm", "asimddp"} <= flags
         if neon:
             if dot:
                 result.append("sdot")

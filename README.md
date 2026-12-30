@@ -2,7 +2,7 @@
 
 面向 **Qwen4-35B-A3B** 的单并发文本推理框架。Python 提供 HTTP 服务与热更新控制，C++17 根据主机指令集选择前向内核。推理只使用 CPU，支持流式输出、工具调用、混合量化、MTP 多 token 预测，以及 DRAM 和 SSD 两级前缀缓存。
 
-以下性能数据来自 **CPU83 原始 Linux AArch64 构建**，尚未在新增兼容内核上复测整模型。双路鲲鹏 920 上，15 次不复用前缀的 2048 输入、2048 输出请求，平均首字时间 **2.310 秒**，后续平均 **9.291 毫秒/token**。13 次达到解码目标，首字均超过 1 秒。扩展精度测试尚不能确认与 BF16 等精度。
+双路鲲鹏 920 上，修复后的 SDOT 构建在 30 次单并发、零前缀命中的 2048 输入、2048 输出请求中，平均首字时间为 **2.236 秒**，后续平均 **9.371 毫秒/token**。26 次达到解码目标，首字均超过 1 秒。与原 CPU83 的[同机配对测试](#sdot-构建复测)未发现明确性能回退。扩展精度测试尚不能确认与 BF16 等精度。
 
 [一键安装](#一键安装) · [内核自动选择](#内核自动选择) · [启动服务](#启动服务) · [工具调用](#工具调用) · [命名与量化](#cpu83-的命名与量化) · [性能对比](#bf16-与-cpu83-性能对比) · [任务精度](#任务精度) · [目录与代码量](#目录与代码量) · [服务接口](#服务接口) · [五项加速技术](#五项加速技术) · [运行指南](engine/README.md)
 
@@ -31,7 +31,7 @@ cd qwen4-cpu
 
 | 架构 | 优先级从高到低 | 选择依据 |
 |---|---|---|
-| AArch64（含 Apple Silicon） | `sdot` → `neon` → `portable` | 有 NEON 和点积扩展时使用 SDOT。只有基础 NEON 时使用加宽乘法和分组求和，无需 FP16FML |
+| AArch64（含 Apple Silicon） | `sdot` → `neon` → `portable` | SDOT 需要 NEON 和点积扩展。Linux 的 Armv8.2-A 构建还检查 CRC32、原子操作和 RDM。基础 NEON 使用加宽乘法和分组求和，无需 FP16FML |
 | x86-64（Intel / AMD） | `avx2` → `portable` | Linux 检查 AVX、AVX2 和 FMA，macOS 检查 AVX2 和 FMA |
 
 [构建程序](engine/build_native.py)会跳过 CPU 不支持的内核。自动模式下，若优化内核编译或试运行失败，会继续尝试较低档的兼容实现。新库通过验证后才更新链接。降级保留原来的模型与量化设置，性能可能不同。所有路径都需要 OpenMP 运行库。
@@ -44,9 +44,11 @@ cd qwen4-cpu
 ./engine/tests/native.sh          # 编译并执行无模型测试
 ```
 
-例如，安装日志中的 `sdot > neon > portable` 是候选顺序，`reuse neon: resident, forward` 表示本次复用了 NEON 库。启动时 [serve.sh](engine/serve.sh) 会检查并优先保留已安装的兼容内核。服务运行期间不会自动切换计算内核。手动指定不支持的内核会报错。更多环境选项见[运行指南](engine/README.md#安装和内核选择)。
+安装日志中的 `sdot > neon > portable` 是候选顺序，`reuse neon: resident, forward` 表示本次复用了 NEON 库。服务运行期间不会自动切换计算内核。手动指定不支持的内核会报错。更多环境选项见[运行指南](engine/README.md#安装和内核选择)。
 
-**验证范围**　Apple Silicon 上的 SDOT、NEON 和通用内核均已通过[无模型测试](engine/tests/README.md)。x86-64 通用路径仅在 Rosetta 下验证了部分算子，AVX2 内核仅完成交叉编译，尚未在原生 x86-64 主机上运行。
+**从旧版 NEON 升级**　若 GCC 12 曾在 `vdotq_s32` 处报 `target specific option mismatch`，更新源码并重启服务。[serve.sh](engine/serve.sh) 检测到旧版自动降级产物需要重编时会重试 SDOT，手动选定的 NEON 会保留。要明确要求 SDOT，可在仓库根目录执行 `./install.sh --kernel sdot`，重启后确认 `/health` 中的 `cpu_kernel` 为 `sdot`。切换内核需要重建两份库。
+
+**验证范围**　鲲鹏 920 上，GCC 12.3 和 Clang 17 均已构建并通过 SDOT 点积探测，GCC 版本还完成了真实模型的[工具调用测试](engine/tests/README.md)。Apple Silicon 上的 SDOT、NEON 和通用内核均已通过无模型测试。x86-64 通用路径仅在 Rosetta 下验证了部分算子，AVX2 内核仅完成交叉编译，尚未在原生 x86-64 主机上运行。
 
 ## 启动服务
 
@@ -86,7 +88,7 @@ python3 examples/tool_call.py
 python3 examples/tool_call.py --stream
 ```
 
-默认的 `auto` 允许模型直接回答。如果必须调用工具，请使用 `required` 或指定函数名。普通响应读取 `message.tool_calls`，流式响应读取 `delta.tool_calls`。等到 `finish_reason="tool_calls"` 再执行。详见[请求、回传和错误处理](engine/README.md#工具调用协议)。
+默认的 `auto` 允许模型直接回答。如果必须调用工具，请使用 `required` 或指定函数名。允许多个调用时，模型仍可能只生成一个，客户端应检查是否覆盖所有目标。普通响应读取 `message.tool_calls`，流式响应读取 `delta.tool_calls`。等到 `finish_reason="tool_calls"` 再执行。详见[请求、回传和错误处理](engine/README.md#工具调用协议)。
 
 ## 架构
 
@@ -128,6 +130,20 @@ python3 examples/tool_call.py --stream
 ## 测试结果
 
 测试机为双路 Kunpeng 920，96 个物理核、约 1 TiB 内存。实测使用 84 核，4 个 NUMA 节点各 21 核。模型已加载，单并发，贪心生成，不启用思考模式。性能目标为首个非空正文到达时间（TTFT）≤ 1 秒，首末生成 ID 的时间差除以间隔数（TPOT）≤ 10 毫秒。
+
+### SDOT 构建复测
+
+原 CPU83 和修复后的版本都使用 SDOT。新版包含兼容构建与工具调用支持。两版按原版、新版、新版、原版顺序分别启动，使用同一组 15 条中英文及代码请求，每版共 30 条。输入和输出各 2048 token，关闭跨请求前缀缓存，性能请求不带工具定义。工具调用另做[功能验证](engine/tests/README.md)。
+
+| 平均指标 | 原 CPU83 同机复测 | 新版 SDOT | 新版相对变化 |
+|---|---:|---:|---:|
+| TTFT | 2255.13 ms | 2235.60 ms | −0.87% |
+| TPOT | 9.342 ms | 9.371 ms | +0.32% |
+| 端到端时间 | 21.378 s | 21.419 s | +0.19% |
+
+两个版本每个生成位置的 ID 和正文都一致。两组对照的 TPOT 分别变化 +1.92% 和 −1.25%，同版两轮波动最高为 1.98%。本次未确认稳定回退或提速，也不足以证明严格等效。原版和新版分别有 25/30、26/30 条达到 TPOT 目标。原版第二轮的一次 1.256 秒长间隔已计入。
+
+[四轮明细与判定方法](benchmarks/README.md#sdot-构建复测) · [60 条脱敏记录](benchmarks/results/sdot.csv)。下方 BF16 对比、历史实文窗口和精度测试保留原 CPU83 的测量结果。
 
 ### BF16 与 CPU83 性能对比
 
@@ -190,14 +206,14 @@ GSM8K 净少答对 3 题。MMLU-Pro 净增的 18 题中，11 题来自只有一�
 | 目录 | 源文件 | 物理行数 | 主要功能 |
 |---|---:|---:|---|
 | [仓库根目录](install.sh) | 1 | 45 | 创建虚拟环境、安装依赖、触发按需构建 |
-| [engine/](engine/) | 24 | 4,640 | CPU 检测、原生内核、服务、工具调用、分词、缓存与模型加载 |
-| [engine/tests/](engine/tests/) | 23 | 2,166 | 安装与降级、算子、回退、注意力、缓存、热更、工具调用及 SSE 测试 |
+| [engine/](engine/) | 24 | 4,653 | CPU 检测、原生内核、服务、工具调用、分词、缓存与模型加载 |
+| [engine/tests/](engine/tests/) | 24 | 2,293 | 安装与降级、算子、回退、注意力、缓存、热更、工具调用及 SSE 测试 |
 | [examples/](examples/) | 1 | 63 | 使用 OpenAI SDK 发起工具调用并回传结果 |
-| [benchmarks/](benchmarks/) | 1 | 52 | 从公开测量记录复算请求统计及配对得失 |
-| [benchmarks/results/](benchmarks/results/) | 0 | 0 | 5 张 CSV，包含性能、精度与分学科数据 |
+| [benchmarks/](benchmarks/) | 1 | 73 | 从公开测量记录复算请求统计、SDOT 版本对比及配对得失 |
+| [benchmarks/results/](benchmarks/results/) | 0 | 0 | 6 张 CSV，包含性能、精度与分学科数据 |
 | [docs/](docs/) | 0 | 0 | 项目插图目录 |
 | [docs/images/](docs/images/) | 0 | 0 | 架构图 PNG |
-| **合计** | **50** | **6,966** | **安装与引擎 4,685 行，示例、测试和复核 2,281 行** |
+| **合计** | **51** | **7,127** | **安装与引擎 4,698 行，示例、测试和复核 2,429 行** |
 
 ## 服务接口
 
@@ -227,6 +243,9 @@ python3 -B tests/test_prefix.py
 
 # 服务已启动时，运行单并发开发样本
 python3 tests/client.py --input 2048 --output 2048 --repeat 2
+
+# 在已安装 OpenAI SDK 的客户端上，验证 SDOT 服务的真实工具调用
+python3 tests/tools_live.py --kernel sdot
 ```
 
 更多操作见[运行指南](engine/README.md)与[测试说明](engine/tests/README.md)。

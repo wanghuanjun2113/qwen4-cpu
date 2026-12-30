@@ -52,6 +52,12 @@ def compiler(kernel):
     cxx = os.getenv("CXX") or ("clang++" if darwin or not shutil.which("g++") else "g++")
     version = subprocess.check_output([cxx, "--version"], text=True).splitlines()[0]
     clang = "clang" in version.lower()
+    isa = ISA[kernel]
+    if kernel == "sdot" and not darwin:
+        # GCC 12's arm_neon.h defines vdotq_* with this exact target.
+        isa = ["-march=armv8.2-a+dotprod"]
+        if not clang:
+            isa.append("-mtune=native")  # Local scheduling without -mcpu=native's extra ISA.
     opts = [
         "-std=c++17",
         "-O3",
@@ -66,7 +72,7 @@ def compiler(kernel):
         "-Werror=return-type",
         f"-DQ4_{kernel.upper()}",
         f'-DQ4_KERNEL="{kernel}"',
-        *ISA[kernel],
+        *isa,
     ]
     if kernel == "portable":
         opts.append(
@@ -246,7 +252,11 @@ def main():
         and previous in options
         and (args.ensure or args.libraries or args.test or args.check)
     ):
-        if old.get("target") in [[*target[:2], x] for x in ISA]:
+        # Keep explicit selections. A stale automatic fallback should retry the
+        # preferred kernel on a full rebuild, e.g. after a compiler flag fix.
+        if old.get("target") in [[*target[:2], x] for x in ISA] and not (
+            args.ensure and not args.libraries and old["target"] == target
+        ):
             target = old["target"]
             options = options[options.index(previous) :]
     if args.test:

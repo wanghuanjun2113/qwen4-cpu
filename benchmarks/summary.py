@@ -11,6 +11,26 @@ def read(name):
         return list(csv.DictReader(stream))
 
 
+def compare_sdot(fixed):
+    rows = read("sdot.csv")
+    windows = ("A1", "B1", "B2", "A2")
+    assert [r["window"] for r in rows] == [w for w in windows for _ in fixed]
+    for r, ref in zip(rows, fixed * len(windows)):
+        assert all(r[k] == ref[k] for k in ("index", "tag", "input_tokens", "output_tokens", "finish"))
+    print("\n2048+2048, no prefix hits, A = CPU83, B = updated SDOT")
+    print("metric              A1         B1         B2         A2          A          B      B/A-1")
+    for key in ("ttft_ms", "tpot_ms", "e2e_ms", "ms_through_eos"):
+        values = [mean(float(r[key]) for r in rows if r["window"] == w) for w in windows]
+        a1, b1, b2, a2 = values
+        a, b = mean([a1, a2]), mean([b1, b2])
+        print(f"{key:15} " + " ".join(f"{v:10.3f}" for v in [*values, a, b]) + f" {b / a - 1:+9.2%}")
+    for side in ("A", "B"):
+        batch = [r for r in rows if r["window"].startswith(side)]
+        fast = sum(float(r["tpot_ms"]) <= 10 for r in batch)
+        match = sum(r["equal_A1"] == "True" for r in batch)
+        print(f"{side}  TPOT<=10 ms {fast}/{len(batch)}  recorded matches to A1 {match}/{len(batch)}")
+
+
 def main():
     rows = read("requests.csv")
     fixed = [r for r in rows if r["mode"] == "fixed"]
@@ -46,6 +66,7 @@ def main():
         assert candidate - baseline == int(result["gain"]) - int(result["loss"])
         n = int(result["questions"])
         print(f"{result['benchmark']}  BF16 {baseline/n:.2%}  CPU83 {candidate/n:.2%}")
+    compare_sdot(fixed)
 
 
 if __name__ == "__main__":

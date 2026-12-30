@@ -38,9 +38,34 @@ class Selection(unittest.TestCase):
             return cpu.profiles()
 
     def test_hwcap(self):
-        self.assertEqual(self.arm(2 | (1 << 20)), ["sdot", "neon", "portable"])
+        sdot = 2 | (1 << 7) | (1 << 8) | (1 << 12) | (1 << 20)
+        self.assertEqual(self.arm(sdot), ["sdot", "neon", "portable"])
+        for bit in (7, 8, 12, 20):
+            self.assertEqual(self.arm(sdot ^ (1 << bit)), ["neon", "portable"])
         self.assertEqual(self.arm(2), ["neon", "portable"])
         self.assertEqual(self.arm(0), ["portable"])
+
+    def test_linux_sdot_target(self):
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(build.subprocess, "check_output", return_value="g++ (GCC) 12.3.1"),
+        ):
+            flags = build.compiler("sdot")[0]
+            self.assertIn("-march=armv8.2-a+dotprod", flags)
+            self.assertIn("-mtune=native", flags)
+            self.assertIn("-march=armv8-a", build.compiler("neon")[0])
+
+    def test_arm_cpuinfo_fallback(self):
+        with (
+            patch.object(sys, "platform", "linux"),
+            patch.object(cpu.platform, "machine", return_value="aarch64"),
+            patch.object(cpu.ctypes, "CDLL", return_value=object()),
+            patch.object(Path, "read_text") as data,
+        ):
+            data.return_value = "Features : asimd crc32 atomics asimdrdm asimddp\n"
+            self.assertEqual(cpu.profiles(), ["sdot", "neon", "portable"])
+            data.return_value += "Features : asimd crc32 asimdrdm asimddp\n"
+            self.assertEqual(cpu.profiles(), ["neon", "portable"])
 
     def test_common_flags(self):
         with (
@@ -127,6 +152,20 @@ class Installer(unittest.TestCase):
         with patch.object(build, "profiles", return_value=["neon", "portable"]):
             self.invoke("--ensure")
             self.assertEqual(json.loads(self.state.read_text())["kernel"], "neon")
+
+    def test_upgrade_retries_automatic_fallback_only(self):
+        self.bad.add("sdot")
+        self.invoke()
+        self.bad.clear()
+        self.invoke("--ensure")
+        self.assertEqual(json.loads(self.state.read_text())["kernel"], "neon")
+        self.revision = "2"
+        self.invoke("--ensure")
+        self.assertEqual(json.loads(self.state.read_text())["kernel"], "sdot")
+        self.invoke("--kernel", "neon")
+        self.revision = "3"
+        self.invoke("--ensure")
+        self.assertEqual(json.loads(self.state.read_text())["kernel"], "neon")
 
     def test_downgrade_and_failed_build(self):
         self.invoke()
