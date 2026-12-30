@@ -161,6 +161,9 @@ class Engine:
                 raise
         access = bind(lib, "storage", PTR, PTR, INT)
         self.rec, self.kv, self.logits = [access(self.handle, i) for i in range(3)]
+        self._checkpoint_copy = bind(
+            lib, "checkpoint_copy", None, PTR, PTR, C.POINTER(PTR), C.POINTER(C.c_size_t), INT, INT
+        )
         self.measure = bind(lib, "metrics", None, PTR, C.POINTER(C.c_double), INT)
         self.metrics()
         self.load_s = time.monotonic() - self.started
@@ -284,6 +287,14 @@ class Engine:
             token = chunk[-1]
             start += len(chunk)
             left -= len(chunk)
+
+    def checkpoint_copy(self, packed, planes, save):
+        count = len(planes)
+        pointers = (PTR * count)(*(C.addressof(C.c_ubyte.from_buffer(p)) for p in planes))
+        sizes = (C.c_size_t * count)(*map(len, planes))
+        self._checkpoint_copy(
+            self.handle, C.byref(C.c_ubyte.from_buffer(packed)), pointers, sizes, count, save
+        )
 
     def next_from_cache(self):
         token = self.active[1](self.handle, None, 0, 0, 3)

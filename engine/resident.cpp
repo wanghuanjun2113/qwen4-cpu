@@ -380,6 +380,23 @@ API void *storage(Runtime *s, int which) {
     if (which == 1) return s->c.context.p;
     return s->b.logits;
 }
+// Stripe each plane across the same pinned team used by the forward pass.
+API void checkpoint_copy(Runtime *s, char *packed, char **planes, const size_t *sizes, int count, int save) {
+    int nt = s->cores.size();
+#pragma omp parallel num_threads(nt)
+    {
+        size_t rank = omp_get_thread_num(), threads = omp_get_num_threads();
+        char *at = packed;
+        for (int i = 0; i < count; ++i) {
+            size_t lo = sizes[i] * rank / threads, hi = sizes[i] * (rank + 1) / threads;
+            if (save)
+                memcpy(at + lo, planes[i] + lo, hi - lo);
+            else
+                memcpy(planes[i] + lo, at + lo, hi - lo);
+            at += sizes[i];
+        }
+    }
+}
 API size_t rec_bytes() {
     return sizeof(Recurrent);
 }

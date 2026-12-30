@@ -105,9 +105,18 @@ if __name__ == "__main__":
     p.add_argument("--output", type=int, default=2048)
     p.add_argument("--seed", type=int, default=0)
     p.add_argument("--repeat", type=int, default=1)
+    p.add_argument(
+        "--check-prefix", action="store_true", help="require full-hit TTFT below 10%% of initial miss TTFT"
+    )
     p.add_argument("--path", type=Path)
     args = p.parse_args()
     client = Client(args.port)
+    if args.check_prefix:
+        if args.repeat < 2:
+            p.error("--check-prefix requires --repeat 2 or more")
+        cache = client.get("/health")["cache"]
+        if not (cache["dram_budget"] or cache["ssd_budget"]):
+            p.error("prefix caching is disabled, set --dram-mib or --ssd-mib on the server")
     ids = client.prompt(args.input, args.seed)
     first_tokens = None
     for i in range(args.repeat):
@@ -121,3 +130,17 @@ if __name__ == "__main__":
             assert tokens == first_tokens
         else:
             first_tokens = tokens
+            first_ms = result["ttft_ms"]
+        if args.check_prefix:
+            if not result["has_text"]:
+                raise SystemExit("no visible output for TTFT measurement")
+            hits = result["cache"]["hit_tokens"]
+            if not i and hits:
+                raise SystemExit("initial request already has a cached prefix, change --seed")
+            if i:
+                if hits != len(ids):
+                    raise SystemExit(f"only {hits}/{len(ids)} prompt tokens restored, check cache budgets")
+                ratio = result["ttft_ms"] / first_ms
+                print(json.dumps(dict(miss_ms=first_ms, hit_ms=result["ttft_ms"], hit_fraction=ratio)))
+                if ratio >= 0.10:
+                    raise SystemExit("full-hit TTFT must be below 10% of miss TTFT")

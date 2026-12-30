@@ -206,6 +206,7 @@ def tests(kernel, tmp):
         "dot",
         "activation",
         "grid",
+        "checkpoint",
         "verify_kernel",
         "panel",
         "verify_state",

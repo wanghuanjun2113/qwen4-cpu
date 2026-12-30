@@ -31,6 +31,38 @@ def compare_sdot(fixed):
         print(f"{side}  TPOT<=10 ms {fast}/{len(batch)}  recorded matches to A1 {match}/{len(batch)}")
 
 
+def compare_prefix():
+    rows = read("prefix.csv")
+    assert len(rows) == 132
+    for r in rows:
+        assert int(r["dram_hit_tokens"]) + int(r["ssd_hit_tokens"]) == int(r["hit_tokens"])
+        assert int(r["verify_steps"]) + int(r["matched_drafts"]) == int(r["output_tokens"]) - 1
+        assert r["matches"] == "True"
+    primary = [r for r in rows if r["output_tokens"] == "2048"]
+    times = {}
+    for r in primary:
+        assert r["input_tokens"] == "2048"
+        assert int(r["hit_tokens"]) == (2048 if r["case"] == "hit" else 0)
+        key = r["version"], r["tier"], r["case"], r["group"], r["tag"]
+        times[key] = float(r["ttft_ms"])
+    assert len(times) == len(primary) == 84
+    print("\nPrefix TTFT (ms)     off      miss       hit   hit/miss   hit/off  worst pair   both<10%")
+    for version in ("v2", "v3"):
+        for tier in ("dram", "mixed", "ssd"):
+            pairs = [
+                (times[version, "off", "off", g, tag], times[version, tier, "miss", g, tag], value)
+                for (v, mode, case, g, tag), value in times.items()
+                if (v, mode, case) == (version, tier, "hit")
+            ]
+            assert len(pairs) == 6
+            off, miss, hit = map(mean, zip(*pairs))
+            ratios = [h / min(o, m) for o, m, h in pairs]
+            print(
+                f"{version} {tier:8} {off:9.2f} {miss:9.2f} {hit:9.2f} "
+                f"{hit / miss:10.2%} {hit / off:9.2%} {max(ratios):11.2%} {sum(x < 0.10 for x in ratios):7}/6"
+            )
+
+
 def main():
     rows = read("requests.csv")
     fixed = [r for r in rows if r["mode"] == "fixed"]
@@ -67,6 +99,7 @@ def main():
         n = int(result["questions"])
         print(f"{result['benchmark']}  BF16 {baseline/n:.2%}  CPU83 {candidate/n:.2%}")
     compare_sdot(fixed)
+    compare_prefix()
 
 
 if __name__ == "__main__":

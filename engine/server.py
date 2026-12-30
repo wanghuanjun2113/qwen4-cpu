@@ -42,7 +42,9 @@ class Service:
         )
         e.switch(e.stage())
         e.set_threshold(args.draft_probability)
-        self.cache = Prefix(e, args.block, args.dram_mib << 20, args.ssd_mib << 20, args.ssd_dir)
+        self.cache = Prefix(
+            e, args.block, args.dram_mib << 20, args.ssd_mib << 20, args.ssd_dir, overlap_write=True
+        )
         self.load_s = time.monotonic() - started
         self.high_water = 0
 
