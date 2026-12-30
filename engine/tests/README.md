@@ -1,0 +1,11 @@
+# CPU developer tests
+
+Run `./tests/native.sh` on the target CPU for self-contained activation, SDOT, state, sparse attention, expert and prefix checks. For a full live-cache comparison, `python tests/prefix_live.py MODEL TRACE SCRATCH` takes a development trace with a JSON array named ids containing 2048 input IDs, and a private temporary directory. Before each hit it destroys the current request memory, then checks the full score vector, recurrent bytes, keys, values, pooled indices and greedy continuation against a cold run. This is a functional check. The script reports engine times without HTTP or detokenization. With --compare 129 the trace must also contain at least 129 matching target token IDs under tokens. The script compares direct generation, forced fallback and the default policy.
+
+- tests/equivalence.py compares all logits, each GDN state, convolution history, KV, raw and pooled index keys, PLE history and last hidden vector. Exercise both sides of 2048 before changing a kernel. The test-only dependency is numpy.
+- tests/client.py uses the live HTTP and SSE path with exact input IDs. It checks the completion length and [DONE]. It records first ID and first non-empty decoded text separately.
+- tests/cache_check.py runs against a cache-disabled server first (--mode cold). Restart with identical flags and --dram-mib 256 --ssd-mib 1024 --ssd-dir followed by a private scratch path. Run --mode cache with the same --path to compare each full/partial response with its cold counterpart. The first cold run may generate a special token, which is counted in the ID comparison.
+
+
+- tests/verify_kernel.cpp and tests/verify_routes.cpp check four/eight-bit batches against the single-vector path. tests/verify_state.cpp checks the convolution ring, recurrent states and attention at seven sequence boundaries. Build the state and routing tests with resident.cpp and the options in build.sh, removing -shared.
+- tests/check_verify.py checks recovery from a controlled proposal mismatch and from true model proposals. tests/spec_bench.py also compares actual predicted ID traces to a direct run. Measurements with supplied continuations in verify_cost.py isolate the verification kernel only. They do not measure token generation.

@@ -1,0 +1,11 @@
+subject,questions,bf16,cpu83,gain,loss
+business,28,15,19,5,1
+chemistry,28,22,24,3,1
+economics,28,25,25,2,2
+health,28,19,23,5,1
+history,28,13,16,5,2
+law,28,16,17,5,4
+math,28,22,22,3,3
+philosophy,28,14,21,9,2
+physics,28,25,23,0,2
+psychology,28,17,16,1,2

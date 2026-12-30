@@ -1,0 +1,3 @@
+benchmark,questions,bf16,cpu83,gain,loss,flip_pct,delta_pp,ci95_low_pp,ci95_high_pp,mcnemar_p,bf16_truncated,cpu83_truncated,bf16_unextracted,cpu83_unextracted
+gsm8k,280,260,257,10,13,8.214,-1.071,-4.643,2.143,0.677639,0,0,0,0
+mmlu_pro,280,188,206,38,20,20.714,6.429,1.429,11.429,0.024746,8,9,34,21
