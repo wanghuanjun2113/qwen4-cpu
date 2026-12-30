@@ -39,6 +39,73 @@ curl -NsS http://127.0.0.1:18329/v1/chat/completions \
 - 默认在 EOS 停止。定长测速可传 `ignore_eos=true`，这会继续生成到长度上限，回答可能跨越自然结束符。输入和输出之和不得超过 capacity。超长请求返回错误，不静默截断。
 - `GET /health` 返回 PID、版本、权重标识、CPU 核号、状态地址、分片精度与缓存计数。控制面和健康检查与生成共用一个调度线程，长请求期间排队。
 
+## 工具调用协议
+
+在聊天请求中传入 `tools` 即可启用，服务端不需要额外启动参数。升级已有服务时需要重启 Python 进程。工具定义由 [Tokens.prompt](tokens.py) 交给检查点自带的模板，生成时由 [ToolCalls.feed](tool_calls.py) 识别 Qwen4 的专用边界 token。普通正文里写出的同名标签不会触发工具。
+
+以下请求指定单个函数。只想让模型自行判断时，将 `tool_choice` 改为 `"auto"`。
+
+```bash
+curl -sS http://127.0.0.1:18329/v1/chat/completions \
+  -H 'Content-Type: application/json' -d '{
+    "model": "Qwen4-35B-A3B",
+    "messages": [{"role":"user","content":"请查询北京天气，简短回答。"}],
+    "tools": [{
+      "type":"function",
+      "function":{
+        "name":"get_weather",
+        "description":"Look up the current weather in a city.",
+        "parameters":{
+          "type":"object",
+          "properties":{"city":{"type":"string","description":"中文城市名"}},
+          "required":["city"],
+          "additionalProperties":false
+        }
+      }
+    }],
+    "tool_choice":{"type":"function","function":{"name":"get_weather"}},
+    "temperature":0,
+    "max_tokens":128
+  }'
+```
+
+### 选择方式
+
+| 参数 | 行为 |
+|---|---|
+| `tool_choice: "auto"` | 提供工具时的默认值。模型可输出正文，也可请求一个或多个函数。 |
+| `tool_choice: "none"` | 本轮不向模型提供工具定义，按普通文本生成。可用于回传结果后的总结。 |
+| `tool_choice: "required"` | 预填充工具调用开头，让模型在已声明的函数中选择。有且只有一个函数时也预填充函数名。 |
+| `tool_choice: {"type":"function","function":{"name":"get_weather"}}` | 只提供指定函数，并在第一次完整调用后结束。 |
+| `parallel_tool_calls: false` | 至多返回一个调用。默认允许多个调用，实际执行和调度由客户端负责，推理服务仍为单并发。 |
+
+### 接收调用与回传结果
+
+1. 检查 `choices[0].finish_reason`。值为 `tool_calls` 时，读取 `message.tool_calls`，其中每个 `function.arguments` 都是 **JSON 字符串**。无正文时 `message.content` 为 `null`。
+2. 流式请求使用 `"stream":true`。每个调用完整解析后，在一个 `delta.tool_calls` 事件里发送 `index`、`id`、`type`、函数名和完整参数。中间事件可能只有 `token_id`。需要用量统计可加 `"stream_options":{"include_usage":true}`。
+3. 客户端解析参数并校验授权。把完整的 assistant 消息加入历史，然后为每次调用追加一个 `role="tool"` 的结果，使用返回的原始 ID。多条结果可乱序回传，模板会按调用顺序排列。下方是追加的两条消息示意，实际 ID 每次生成。
+
+```json
+[
+  {
+    "role": "assistant",
+    "content": null,
+    "tool_calls": [
+      {"id":"call_example","type":"function","function":{"name":"get_weather","arguments":"{\"city\":\"北京\"}"}}
+    ]
+  },
+  {"role":"tool","tool_call_id":"call_example","content":"{\"city\":\"北京\",\"temp_c\":23}"}
+]
+```
+
+将更新后的历史再次发给聊天接口。可用[客户端示例](../examples/tool_call.py)走通这两轮。
+
+### 边界与限制
+
+- 支持最多 128 个 `type="function"` 工具。函数名由 1–64 个英文字母、数字、下划线或连字符组成。参数使用对象 schema，支持顶层基础类型、必填字段和 `additionalProperties: false`。嵌套约束、枚举等仍需客户端校验，不提供 `strict: true` 约束解码。
+- 强制调用要求关闭思考模式（默认）。强制预填充的控制符和函数头计入输入 token。用相同的 `messages`、`tools` 与选择参数请求 `/tokenize` 可核对长度。`/v1/completions` 不接受工具参数。
+- 未声明的指定函数、缺失或重复的结果 ID 等请求错误返回 HTTP 400。生成的调用格式或参数无效时返回 `invalid_tool_call` 错误，SSE 已开始时通过流内错误通知。长度截断的未完成调用不会作为工具返回。遇 `length`、错误或断流时请勿执行。
+
 ## CPU、量化与内存
 
 | 参数 | 含义 |

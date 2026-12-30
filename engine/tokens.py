@@ -30,6 +30,9 @@ class Tokens:
         )
         self.eos = set(json.loads((root / "generation_config.json").read_text())["eos_token_id"])
         names = set(cfg["additional_special_tokens"]) | set(cfg["extra_special_tokens"].values())
+        self.tool_open = special["<tool_call>"]
+        self.tool_close = special["</tool_call>"]
+        self.think_end = special["</think>"]
         self.skip = {special[x] for x in names} | self.eos
         path = root / "encoding_qwen4.py"
         raw = path.read_bytes().replace(b"\r\n", b"\n")
@@ -51,9 +54,9 @@ class Tokens:
             else self.enc.encode_ordinary(text)
         )
 
-    def prompt(self, messages, thinking=False):
+    def prompt(self, messages, thinking=False, tools=None):
         return self.chat.render_tokens(
-            messages, add_generation_prompt=True, enable_thinking=thinking, preserve_thinking=True
+            messages, tools=tools, add_generation_prompt=True, enable_thinking=thinking, preserve_thinking=True
         )
 
     def decoder(self):

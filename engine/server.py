@@ -14,6 +14,7 @@ from pathlib import Path
 from prefix import Prefix
 from runtime import Engine
 from tokens import Tokens
+from tool_calls import InvalidCall, ToolCalls, check_history
 
 MODEL = "Qwen4-35B-A3B"
 
@@ -111,18 +112,25 @@ class Service:
             e.switch(candidate)
         return dict(self.health(), update_ms=(time.perf_counter() - start) * 1000)
 
-    def ids(self, body):
+    def prepare(self, body):
         if "messages" in body:
             messages = body["messages"]
             if not isinstance(messages, list) or not messages:
                 raise ValueError("messages must be a nonempty list")
-            thinking = body.get("chat_template_kwargs", {}).get("enable_thinking", False)
-            return self.tokens.prompt(messages, thinking)
+            options = body.get("chat_template_kwargs") or {}
+            if not isinstance(options, dict):
+                raise ValueError("chat_template_kwargs must be an object")
+            thinking = options.get("enable_thinking", False)
+            check_history(messages)
+            calls = ToolCalls(body, self.tokens, thinking)
+            ids = self.tokens.prompt(messages, thinking, calls.tools)
+            ids.extend(calls.prefix)
+            return ids, calls if calls.tools else None
         prompt = body["prompt"]
         if isinstance(prompt, str):
-            return self.tokens.enc.encode_ordinary(prompt)
+            return self.tokens.enc.encode_ordinary(prompt), None
         if isinstance(prompt, list) and all(type(i) is int and 0 <= i < 248320 for i in prompt):
-            return prompt
+            return prompt, None
         raise ValueError("expected text or token ids")
 
     def generate(self, ids, count, ignore_eos):
@@ -185,6 +193,8 @@ class API(BaseHTTPRequestHandler):
             return
         except Exception as err:
             data = {"error": {"message": str(err)}}
+            if isinstance(err, InvalidCall):
+                data["error"]["type"] = "invalid_tool_call"
             if self.sse:
                 self.wfile.write(b"data: " + encode(data) + b"\n\ndata: [DONE]\n\n")
             else:
@@ -199,7 +209,14 @@ class API(BaseHTTPRequestHandler):
         if not 1 <= size <= 32 << 20:
             raise ValueError("invalid body size")
         body = json.loads(self.rfile.read(size))
-        ids = app.ids(body)
+        if not isinstance(body, dict):
+            raise ValueError("request must be a JSON object")
+        chat = self.path == "/v1/chat/completions"
+        if any(k in body for k in ("tools", "tool_choice", "parallel_tool_calls")) and (
+            "messages" not in body or self.path == "/v1/completions"
+        ):
+            raise ValueError("tools require chat messages")
+        ids, calls = app.prepare(body)
         if self.path == "/tokenize":
             self.respond(dict(count=len(ids), tokens=ids))
             return
@@ -208,7 +225,6 @@ class API(BaseHTTPRequestHandler):
         count = body.get("max_tokens", body.get("max_completion_tokens", 256))
         if type(count) is not int or count < 1 or not ids or len(ids) + count > app.e.capacity:
             raise ValueError("invalid length or capacity exceeded")
-        chat = self.path == "/v1/chat/completions"
         self.sse = bool(body.get("stream"))
         obj = ("chat.completion.chunk" if self.sse else "chat.completion") if chat else "text_completion"
         meta = dict(id="cmpl-" + uuid.uuid4().hex, object=obj, created=int(time.time()), model=MODEL)
@@ -225,10 +241,17 @@ class API(BaseHTTPRequestHandler):
         for i, (token, text, finish) in enumerate(
             app.generate(ids, count, body.get("ignore_eos", False)), 1
         ):
+            call = None
+            if calls:
+                text, call, finish = calls.feed(token, text, finish)
             if self.sse:
                 choice = dict(index=0, finish_reason=finish)
                 if chat:
                     delta = dict(content=text, token_id=token)
+                    if calls and not text:
+                        del delta["content"]
+                    if call:
+                        delta["tool_calls"] = [dict(index=len(calls.calls) - 1, **call)]
                     if i == 1:
                         delta["role"] = "assistant"
                     choice["delta"] = delta
@@ -237,6 +260,8 @@ class API(BaseHTTPRequestHandler):
                 emit([choice])
             else:
                 result.append(text)
+            if finish:
+                break
         usage = dict(prompt_tokens=len(ids), completion_tokens=i, total_tokens=i + len(ids))
         if self.sse:
             if body.get("stream_options", {}).get("include_usage"):
@@ -245,7 +270,11 @@ class API(BaseHTTPRequestHandler):
         else:
             choice = dict(index=0, finish_reason=finish)
             if chat:
-                choice["message"] = dict(role="assistant", content="".join(result))
+                content = "".join(result)
+                message = dict(role="assistant", content=content)
+                if calls and calls.calls:
+                    message.update(content=content or None, tool_calls=calls.calls)
+                choice["message"] = message
             else:
                 choice["text"] = "".join(result)
             self.respond(dict(meta, choices=[choice], usage=usage))

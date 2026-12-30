@@ -1,5 +1,9 @@
 # CPU developer tests
 
+Run `.venv/bin/python -B tests/test_tools.py` for HTTP, streaming, tool selection, argument types, matching IDs and malformed output. This uses deterministic token fixtures and requires no weights. With a running model and the optional OpenAI SDK, run `python ../examples/tool_call.py --stream` for a live round trip.
+
+The live tool check used the Qwen4-35B-A3B checkpoint on a Linux AArch64 host (84 threads, NEON fallback, 4/4/8, MTP depth 3) with OpenAI Python 3.76.1 as a client. Checks included JSON and SSE, two calls with results returned in reverse order, a named no-argument function, tool selection modes, typed arguments, truncation and a fresh call ID after a DRAM prefix hit. This was a functional check, not a new speed benchmark.
+
 Run from the engine directory. `./tests/native.sh` uses the installed CPU backend, or detects one if no build exists. Pass `--kernel portable` to exercise the fallback. `python3 -B tests/test_build.py` tests capability detection, cache validation, downgrade and failed-build handling without a compiler or model. Use `../install.sh --check` to validate a deployed pair of libraries.
 
 Run `./tests/native.sh` on the target CPU for self-contained activation, signed byte dot products, state, sparse attention, expert and prefix checks. For a full live-cache comparison, `python tests/prefix_live.py MODEL TRACE SCRATCH` takes a development trace with a JSON array named ids containing 2048 input IDs, and a private temporary directory. Before each hit it destroys the current request memory, then checks the full score vector, recurrent bytes, keys, values, pooled indices and greedy continuation against a cold run. This is a functional check. The script reports engine times without HTTP or detokenization. With --compare 129 the trace must also contain at least 129 matching target token IDs under tokens. The script compares direct generation, forced fallback and the default policy.

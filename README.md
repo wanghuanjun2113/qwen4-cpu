@@ -1,10 +1,10 @@
 # Qwen4 CPU
 
-面向 **Qwen4-35B-A3B** 的单并发文本推理框架。Python 提供 HTTP 服务与热更新控制，C++17 根据主机指令集选择前向内核。推理只使用 CPU，支持流式输出、混合量化、MTP 多 token 预测，以及 DRAM 和 SSD 两级前缀缓存。
+面向 **Qwen4-35B-A3B** 的单并发文本推理框架。Python 提供 HTTP 服务与热更新控制，C++17 根据主机指令集选择前向内核。推理只使用 CPU，支持流式输出、工具调用、混合量化、MTP 多 token 预测，以及 DRAM 和 SSD 两级前缀缓存。
 
 以下性能数据来自 **CPU83 原始 Linux AArch64 构建**，尚未在新增兼容内核上复测整模型。双路鲲鹏 920 上，15 次不复用前缀的 2048 输入、2048 输出请求，平均首字时间 **2.310 秒**，后续平均 **9.291 毫秒/token**。13 次达到解码目标，首字均超过 1 秒。扩展精度测试尚不能确认与 BF16 等精度。
 
-[一键安装](#一键安装) · [内核自动选择](#内核自动选择) · [启动服务](#启动服务) · [命名与量化](#cpu83-的命名与量化) · [性能对比](#bf16-与-cpu83-性能对比) · [任务精度](#任务精度) · [目录与代码量](#目录与代码量) · [服务接口](#服务接口) · [五项加速技术](#五项加速技术) · [运行指南](engine/README.md)
+[一键安装](#一键安装) · [内核自动选择](#内核自动选择) · [启动服务](#启动服务) · [工具调用](#工具调用) · [命名与量化](#cpu83-的命名与量化) · [性能对比](#bf16-与-cpu83-性能对比) · [任务精度](#任务精度) · [目录与代码量](#目录与代码量) · [服务接口](#服务接口) · [五项加速技术](#五项加速技术) · [运行指南](engine/README.md)
 
 ## 一键安装
 
@@ -74,11 +74,25 @@ curl -N http://127.0.0.1:18329/v1/chat/completions \
 
 要启用两级前缀缓存，将启动命令中的两个零预算改为 `--block 1024 --dram-mib 2048 --ssd-mib 16384 --ssd-dir "$PWD/store"`。另加 `--kv-dir "$PWD/live"` 可以将当前请求的 KV 映射到文件。两类存储独立计量，文件可能命中 Linux 页缓存。请为每个实例使用独立的私有目录。
 
+## 工具调用
+
+`POST /v1/chat/completions` 支持 OpenAI 风格的 `tools`、`tool_choice` 和 `parallel_tool_calls`。服务只生成调用请求。客户端负责校验函数名、参数和权限，执行工具后按 `tool_call_id` 回传结果。
+
+服务启动后可从仓库根目录运行[完整示例](examples/tool_call.py)。示例只允许查询北京，使用模拟气温，不访问外部天气服务。OpenAI Python SDK 仅供示例使用。
+
+```bash
+python3 -m pip install openai
+python3 examples/tool_call.py
+python3 examples/tool_call.py --stream
+```
+
+默认的 `auto` 允许模型直接回答。如果必须调用工具，请使用 `required` 或指定函数名。普通响应读取 `message.tool_calls`，流式响应读取 `delta.tool_calls`。等到 `finish_reason="tool_calls"` 再执行。详见[请求、回传和错误处理](engine/README.md#工具调用协议)。
+
 ## 架构
 
 ![Qwen4 CPU 架构图，展示分词、前缀缓存、推理调度、常驻状态、可热更新前向库、软件依赖与硬件](docs/images/architecture.png)
 
-一次请求从 [Service.generate](engine/server.py) 开始。聊天模板生成 token ID 后，[Prefix.prefill](engine/prefix.py) 查找可复用的前缀，[Engine](engine/runtime.py) 通过 `ctypes` 调用原生库，补算剩余输入并逐步生成。Python 将 token 解码为正文，通过 SSE 或完整 JSON 返回。
+[Service.prepare](engine/server.py) 处理消息、工具定义与选择策略。聊天模板生成 token ID 后，[Prefix.prefill](engine/prefix.py) 查找可复用的前缀，[Engine](engine/runtime.py) 通过 `ctypes` 调用原生库，补算剩余输入并逐步生成。Python 将 token 解码为正文，通过 SSE 或完整 JSON 返回。
 
 - **常驻状态**由 [resident.so](engine/resident.cpp) 管理，包括权重映射、量化打包、CPU 绑核、活动 KV 和循环状态。可选的文件映射为活动 KV 提供后备存储。
 - **前向计算**由 [forward.so](engine/forward.cpp) 执行。模型包含 30 层门控 Delta 网络（GDN）和 10 层稀疏注意力（QSA）。每个 MoE 层从 256 个路由专家中选择 8 个，并计算一个共享专家。
@@ -176,21 +190,22 @@ GSM8K 净少答对 3 题。MMLU-Pro 净增的 18 题中，11 题来自只有一�
 | 目录 | 源文件 | 物理行数 | 主要功能 |
 |---|---:|---:|---|
 | [仓库根目录](install.sh) | 1 | 45 | 创建虚拟环境、安装依赖、触发按需构建 |
-| [engine/](engine/) | 23 | 4,402 | CPU 检测、原生内核、服务、分词、缓存与模型加载 |
-| [engine/tests/](engine/tests/) | 22 | 1,905 | 安装与降级、算子、回退、注意力、缓存、热更及 SSE 测试 |
+| [engine/](engine/) | 24 | 4,640 | CPU 检测、原生内核、服务、工具调用、分词、缓存与模型加载 |
+| [engine/tests/](engine/tests/) | 23 | 2,166 | 安装与降级、算子、回退、注意力、缓存、热更、工具调用及 SSE 测试 |
+| [examples/](examples/) | 1 | 63 | 使用 OpenAI SDK 发起工具调用并回传结果 |
 | [benchmarks/](benchmarks/) | 1 | 52 | 从公开测量记录复算请求统计及配对得失 |
 | [benchmarks/results/](benchmarks/results/) | 0 | 0 | 5 张 CSV，包含性能、精度与分学科数据 |
 | [docs/](docs/) | 0 | 0 | 项目插图目录 |
 | [docs/images/](docs/images/) | 0 | 0 | 架构图 PNG |
-| **合计** | **47** | **6,404** | **安装与引擎 4,447 行，测试和复核 1,957 行** |
+| **合计** | **50** | **6,966** | **安装与引擎 4,685 行，示例、测试和复核 2,281 行** |
 
 ## 服务接口
 
 | 入口 | 主要功能 |
 |---|---|
-| `POST /v1/chat/completions` | 输入 `messages`，支持非流式 JSON 与流式 SSE |
+| `POST /v1/chat/completions` | 输入 `messages`，支持函数调用、非流式 JSON 与流式 SSE |
 | `POST /v1/completions` | 输入文本或 token ID 数组 `prompt` |
-| `POST /tokenize` | 按实际聊天模板或原始文本返回 `count`、`tokens` |
+| `POST /tokenize` | 按包含工具定义的聊天模板或原始文本返回 `count`、`tokens` |
 | `GET /v1/models` | 查看当前模型标识 |
 | `GET /health` | 查看核组、量化配置、构建版本、KV 容量、命中和提案计数 |
 | `GET /metrics` | 获取 KV 容量与已用位置高水位 |
@@ -207,6 +222,7 @@ GSM8K 净少答对 3 题。MMLU-Pro 净增的 18 题中，11 题来自只有一�
 ```bash
 # 在 engine/ 目录，先运行不需要模型的测试
 python3 -B tests/test_prefix.py
+.venv/bin/python -B tests/test_tools.py
 ./tests/native.sh
 
 # 服务已启动时，运行单并发开发样本
